@@ -1,0 +1,43 @@
+1. Setup and Imports
+text
+Install: pip install pandas numpy scikit-learn xgboost lightgbm catboost plotly category_encoders pyyaml
+Import all: import pandas as pd, numpy as np, from sklearn.model_selection import TimeSeriesSplit, from sklearn.preprocessing import LabelEncoder, OrdinalEncoder, from sklearn.metrics import mean_squared_error, import xgboost as xgb, import plotly.express as px, import yaml, warnings; warnings.filterwarnings('ignore')
+Set seeds: np.random.seed(42); import random; random.seed(42)
+2. Load and Explore Data
+text
+Load: train = pd.read_csv('train.csv'); test = pd.read_csv('test.csv'); sample_sub = pd.read_csv('sample_submission.csv')
+Parse datetime: for df in [train, test]: df['DATE_TIME'] = pd.to_datetime(df['DATE_TIME']); df['hour'] = df['DATE_TIME'].dt.hour; df['minute'] = df['DATE_TIME'].dt.minute; df['day'] = df['DATE_TIME'].dt.day; df['month'] = df['DATE_TIME'].dt.month; df['weekday'] = df['DATE_TIME'].dt.weekday; df['is_peak'] = (df['hour'].between(10,14)).astype(int)
+Basic EDA: print(train.describe()); print(train['SOURCE_KEY'].value_counts()); px.line(train.groupby('hour')['AC_POWER'].mean(), title='Hourly Avg Power').show(); train['AC_POWER'].hist(bins=50)
+Check baseline RMSE: train['baseline_pred'] = train['AC_POWER_24H_AGO']; print(np.sqrt(mean_squared_error(train['AC_POWER'], train['baseline_pred'])))
+3. Feature Engineering
+text
+Merge inverter stats: inverter_stats = train.groupby('SOURCE_KEY')['AC_POWER'].agg(['mean','std','min','max','median']).reset_index(); train = train.merge(inverter_stats, on='SOURCE_KEY', suffixes=('', '_inv')); test = test.merge(inverter_stats, on='SOURCE_KEY', suffixes=('', '_inv'))
+Lag features: train['lag_power_diff'] = train['AC_POWER'] - train['AC_POWER_24H_AGO']; train['lag_ratio'] = train['AC_POWER'] / (train['AC_POWER_24H_AGO'] + 1e-6); test['lag_power_diff'] = test['AC_POWER_24H_AGO'].diff().fillna(0); test['lag_ratio'] = test['AC_POWER_24H_AGO'].shift(1).fillna(1)  # Approximate for test
+Cyclic time: train['hour_sin'] = np.sin(2*np.pi*train['hour']/24); train['hour_cos'] = np.cos(2*np.pi*train['hour']/24)
+Encode SOURCE_KEY: oe = OrdinalEncoder(); for df in [train,test]: df['SOURCE_KEY_enc'] = oe.fit_transform(df[['SOURCE_KEY']]).flatten()
+Drop non-features: train.drop(['DATE_TIME', 'AC_POWER'], axis=1, inplace=True, errors='ignore'); features = train.columns.tolist()
+Save config: config = {'features': features}; with open('config.yaml', 'w') as f: yaml.dump(config, f)
+4. Train-Validation Split and CV
+text
+Sort by time: train = train.sort_values('DATE_TIME').reset_index(drop=True)  # Assume DATE_TIME restored temporarily
+CV setup: tscv = TimeSeriesSplit(n_splits=5)
+Def RMSE func: def rmse(y_true, y_pred): return np.sqrt(mean_squared_error(y_true, y_pred))
+5. XGBoost Model Training
+text
+Params: params = {'objective': 'reg:squarederror', 'n_estimators': 1000, 'max_depth': 8, 'learning_rate': 0.05, 'subsample': 0.8, 'colsample_bytree': 0.8, 'random_state': 42, 'tree_method': 'hist', 'early_stopping_rounds': 50}
+OOF preds: oof_pred = np.zeros(len(train)); scores = []
+For fold, (tr_idx, val_idx) in enumerate(tscv.split(train)): X_tr, y_tr = train.iloc[tr_idx][features], train.iloc[tr_idx]['AC_POWER']; X_val, y_val = train.iloc[val_idx][features], train.iloc[val_idx]['AC_POWER']
+X_tr_enc = pd.DataFrame(oe.transform(X_tr[['SOURCE_KEY']]), columns=['SOURCE_KEY_enc'], index=X_tr.index)  # Re-encode if needed
+model = xgb.XGBRegressor(**params); model.fit(X_tr[features], y_tr, eval_set=[(X_val[features], y_val)], verbose=100)
+oof_pred[val_idx] = model.predict(X_val[features]); scores.append(rmse(y_val, oof_pred[val_idx]))
+Print: print(f'CV RMSE: {np.mean(scores):.4f} (+/- {np.std(scores)*2:.4f})')
+Full train: final_model = xgb.XGBRegressor(**params); final_model.fit(train[features], train['AC_POWER'])  # Restore target
+Feature importance plot: xgb.plot_importance(final_model); plt.show()
+6. Predict and Submit
+text
+Test preds: test['AC_POWER'] = final_model.predict(test[features]); sub = test[['id', 'AC_POWER']].copy()
+Clip negatives: sub['AC_POWER'] = np.clip(sub['AC_POWER'], 0, None)
+Save: sub.to_csv('submission_xgb.csv', index=False); print(sub.head())
+Ensemble optional: lightgbm quick run with similar params, average preds for +0.01 RMSE boost
+Expected Performance
+Baseline RMSE ~0.15-0.20 from lag copy; XGBoost CV ~0.10-0.12, top leaderboard ~0.08 with ensembles. Rerun CV after FE to validate; aim for < baseline by 30% to place high in this small competition (11 subs).
